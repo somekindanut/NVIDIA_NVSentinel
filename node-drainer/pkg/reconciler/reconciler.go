@@ -438,9 +438,8 @@ func (r *Reconciler) ProcessEventGeneric(ctx context.Context,
 
 	nodeQuarantinedStatus := healthEventWithStatus.HealthEventStatus.NodeQuarantined
 
-	// An event whose node was found deleted finishes that cancellation, which deletes its
-	// DrainRequest before the event turns terminal. The ordinary cancellation below would write
-	// Cancelled even if that delete failed, and leave the DrainRequest behind.
+	// An event whose node was found deleted finishes that cancellation. Unlike the ordinary
+	// cancellation below, it does not read or write the node, which can be a new node that has the name.
 	_, deletedNodeCancelPending := r.deletedNodeCancels.Load(eventID)
 
 	if !deletedNodeCancelPending && r.isEventCancelled(eventID, nodeName, (*model.Status)(&nodeQuarantinedStatus),
@@ -670,12 +669,7 @@ func (r *Reconciler) executeCancel(ctx context.Context, action *evaluator.DrainA
 	if action.NodeDeleted {
 		r.deletedNodeCancels.Store(eventID, struct{}{})
 
-		cleanupCtx, cancel := context.WithTimeout(ctx, deletedNodeCleanupTimeout)
-		err := r.deleteCustomDrainCR(cleanupCtx, nodeName, event)
-
-		cancel()
-
-		if err != nil {
+		if err := r.DeleteCustomDrainCR(ctx, nodeName, event); err != nil {
 			return err
 		}
 	}
@@ -1741,6 +1735,10 @@ func (r *Reconciler) handleCancelledEvent(ctx context.Context, nodeName string,
 		return errors.New("missing UserPodsEvictionStatus")
 	}
 
+	if err := r.DeleteCustomDrainCR(ctx, nodeName, event); err != nil {
+		return err
+	}
+
 	podsEvictionStatus := healthEvent.HealthEventStatus.UserPodsEvictionStatus
 	podsEvictionStatus.Status = string(model.Cancelled)
 
@@ -1759,15 +1757,16 @@ func (r *Reconciler) handleCancelledEvent(ctx context.Context, nodeName string,
 		return fmt.Errorf("failed to update MongoDB status for cancelled event on node %s: %w", nodeName, err)
 	}
 
-	r.deleteCustomDrainCRIfEnabled(ctx, nodeName, event)
-
 	// The draining label and state belong to the node, not to one event. A newer event that is
 	// still draining the node keeps them, so only its own completion or cancellation clears them.
+	// Only a value of node-drainer is removed, as in removeDrainLabel: after a failed deletion of the
+	// DrainRequest this pass can run when fault-quarantine has quarantined the node again.
 	if r.newerDrainInProgress(nodeName, healthEvent.CreatedAt) {
 		slog.InfoContext(ctx, "A newer drain of the node is in progress, keeping its draining label",
 			"node", nodeName, "eventID", eventID)
-	} else if _, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx,
-		nodeName, statemanager.DrainingLabelValue, true); err != nil {
+	} else if _, err := r.Config.StateManager.RemoveNVSentinelStateNodeLabelIfMatch(ctx, nodeName,
+		statemanager.DrainingLabelValue, statemanager.DrainSucceededLabelValue, statemanager.DrainFailedLabelValue,
+		statemanager.DrainStoppedLabelValue); err != nil {
 		slog.ErrorContext(ctx, "Failed to remove draining label for cancelled event",
 			"node", nodeName,
 			"error", err)
@@ -1839,17 +1838,19 @@ func (r *Reconciler) executeCustomDrain(ctx context.Context, action *evaluator.D
 	return fmt.Errorf("waiting for custom drain CR to complete: %s", crName)
 }
 
-// deletedNodeCleanupTimeout bounds the DrainRequest cleanup of a deleted node's event, so an API
-// server that does not answer fails the cleanup instead of holding the worker.
-const deletedNodeCleanupTimeout = 10 * time.Second
+// customDrainDeleteTimeout bounds the deletion of a DrainRequest, so an API server that does not
+// answer fails the deletion instead of holding the worker.
+const customDrainDeleteTimeout = 10 * time.Second
 
 func (r *Reconciler) deleteCustomDrainCRIfEnabled(ctx context.Context, nodeName string, event datastore.Event) {
-	_ = r.deleteCustomDrainCR(ctx, nodeName, event)
+	_ = r.DeleteCustomDrainCR(ctx, nodeName, event)
 }
 
-// deleteCustomDrainCR deletes the event's DrainRequest when custom drain is enabled. A missing
-// DrainRequest is not an error, so a failed deletion can be retried.
-func (r *Reconciler) deleteCustomDrainCR(ctx context.Context, nodeName string, event datastore.Event) error {
+// DeleteCustomDrainCR deletes the event's DrainRequest when custom drain is enabled. A missing
+// DrainRequest is not an error, so a failed deletion can be retried. A cancellation deletes it before the
+// event turns terminal, because a terminal event is not processed again and the plugin would go on with
+// the drain. Cold start is one such caller: it ends a stale event with no pass.
+func (r *Reconciler) DeleteCustomDrainCR(ctx context.Context, nodeName string, event datastore.Event) error {
 	if !r.Config.TomlConfig.CustomDrain.Enabled {
 		return nil
 	}
@@ -1870,7 +1871,10 @@ func (r *Reconciler) deleteCustomDrainCR(ctx context.Context, nodeName string, e
 	crName := customdrain.GenerateCRName(nodeName, eventID)
 	span.SetAttributes(attribute.String("node_drainer.custom_cr.name", crName))
 
-	if err := r.customDrainClient.DeleteDrainCR(ctx, crName); err != nil {
+	deleteCtx, cancel := context.WithTimeout(ctx, customDrainDeleteTimeout)
+	defer cancel()
+
+	if err := r.customDrainClient.DeleteDrainCR(deleteCtx, crName); err != nil {
 		slog.WarnContext(ctx, "Failed to delete custom drain CR",
 			"node", nodeName,
 			"crName", crName,
